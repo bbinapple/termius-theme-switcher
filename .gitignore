@@ -14,3 +14,6 @@ LATEST.json
 # 临时文件
 *.tmp
 /tmp/
+
+# OMC 会话/状态
+.omc/

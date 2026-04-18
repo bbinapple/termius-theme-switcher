@@ -33,7 +33,7 @@
 ## Installation / 安装
 
 ```bash
-git clone https://github.com/YOUR_USERNAME/termius-theme-switcher.git
+git clone https://github.com/bbinapple/termius-theme-switcher.git
 cd termius-theme-switcher
 bash install.sh
 ```
