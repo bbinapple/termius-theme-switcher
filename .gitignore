@@ -1,0 +1,16 @@
+# 用户数据（本机生成，不上传）
+~/.termius-themes/
+themes.json
+backup/
+CURRENT.json
+ORIGINAL.json
+LATEST.json
+
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+
+# 临时文件
+*.tmp
+/tmp/

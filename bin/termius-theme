@@ -1,0 +1,285 @@
+#!/usr/bin/env bash
+THEMES_DIR="$HOME/.termius-themes"
+BACKUP_DIR="$THEMES_DIR/backup"
+THEMES_JSON="$THEMES_DIR/themes.json"
+CURRENT_JSON="$THEMES_DIR/CURRENT.json"
+ORIGINAL_JSON="$THEMES_DIR/ORIGINAL.json"
+TERMIUS_ASAR="/Applications/Termius.app/Contents/Resources/app.asar"
+TERM_PLIST="$HOME/Library/Preferences/com.apple.Terminal.plist"
+MAX_BACKUPS=20
+
+mkdir -p "$THEMES_DIR" "$BACKUP_DIR"
+export THEMES_DIR BACKUP_DIR THEMES_JSON CURRENT_JSON ORIGINAL_JSON TERMIUS_ASAR TERM_PLIST MAX_BACKUPS
+
+python3 - "$@" <<'PYEOF'
+import json, sys, os, re, subprocess, shutil, tempfile, plistlib
+from datetime import datetime
+
+THEMES_DIR   = os.environ["THEMES_DIR"]
+BACKUP_DIR   = os.environ["BACKUP_DIR"]
+THEMES_JSON  = os.environ["THEMES_JSON"]
+CURRENT_JSON = os.environ["CURRENT_JSON"]
+ORIGINAL_JSON= os.environ["ORIGINAL_JSON"]
+TERMIUS_ASAR = os.environ["TERMIUS_ASAR"]
+TERM_PLIST   = os.environ["TERM_PLIST"]
+MAX_BACKUPS  = int(os.environ.get("MAX_BACKUPS", 20))
+
+# ── NSColor encode / decode ───────────────────────────────
+def encode_nscolor(r_f, g_f, b_f):
+    rgb = f"{r_f:.10g} {g_f:.10g} {b_f:.10g}\x00".encode()
+    data = {
+        "$version": 100000,
+        "$archiver": "NSKeyedArchiver",
+        "$top": {"root": plistlib.UID(1)},
+        "$objects": [
+            "$null",
+            {"NSRGB": rgb, "NSColorSpace": 1, "$class": plistlib.UID(2)},
+            {"$classname": "NSColor", "$classes": ["NSColor", "NSObject"]},
+        ],
+    }
+    return plistlib.dumps(data, fmt=plistlib.FMT_BINARY)
+
+def decode_nscolor(blob):
+    try:
+        d = plistlib.loads(bytes(blob))
+        obj = d["$objects"][1]
+        rgb_b = obj.get("NSRGB", b"1 1 1\x00")
+        parts = rgb_b.rstrip(b"\x00").split()
+        r, g, b = [float(p) for p in parts]
+        return "#{:02x}{:02x}{:02x}".format(int(r*255), int(g*255), int(b*255))
+    except Exception:
+        return "#000000"
+
+def hex_to_float(h):
+    h = h.lstrip("#")[:6].ljust(6, "0")
+    return int(h[0:2],16)/255, int(h[2:4],16)/255, int(h[4:6],16)/255
+
+def brightness(h):
+    r,g,b = hex_to_float(h)
+    return (r*299 + g*587 + b*114) / 1000 * 255
+
+# ── Terminal plist ─────────────────────────────────────────
+ANSI_KEYS = [
+    "ANSIBlackColor","ANSIRedColor","ANSIGreenColor","ANSIYellowColor",
+    "ANSIBlueColor","ANSIMagentaColor","ANSICyanColor","ANSIWhiteColor",
+    "ANSIBrightBlackColor","ANSIBrightRedColor","ANSIBrightGreenColor",
+    "ANSIBrightYellowColor","ANSIBrightBlueColor","ANSIBrightMagentaColor",
+    "ANSIBrightCyanColor","ANSIBrightWhiteColor",
+]
+
+def read_term_plist():
+    tmp = "/tmp/_termius_export.plist"
+    subprocess.run(["defaults","export","com.apple.Terminal", tmp], check=True)
+    with open(tmp,"rb") as f:
+        return plistlib.load(f)
+
+def write_term_plist(prefs):
+    tmp = "/tmp/_termius_import.plist"
+    with open(tmp,"wb") as f:
+        plistlib.dump(prefs, f, fmt=plistlib.FMT_BINARY)
+    subprocess.run(["defaults","import","com.apple.Terminal", tmp], check=True)
+
+def current_profile_name():
+    r = subprocess.run(
+        ["defaults","read","com.apple.Terminal","Default Window Settings"],
+        capture_output=True, text=True)
+    return r.stdout.strip() or "Basic"
+
+# ── AppleScript：直接改当前 tab 颜色（每窗口独立）────────
+def rgb_as(h):
+    r,g,b = hex_to_float((h or "#000000")[:7])
+    return int(r*65535), int(g*65535), int(b*65535)
+
+def applescript_apply_tab(theme):
+    fg  = rgb_as(theme.get("foregroundColor","#ffffff"))
+    bg  = rgb_as(theme.get("backgroundColor","#000000"))
+    cur = rgb_as(theme.get("cursorColor","#ffffff"))
+    script = f"""tell application "Terminal"
+  tell tab 1 of front window
+    set background color to {{{bg[0]},{bg[1]},{bg[2]}}}
+    set normal text color to {{{fg[0]},{fg[1]},{fg[2]}}}
+    set cursor color to {{{cur[0]},{cur[1]},{cur[2]}}}
+  end tell
+end tell"""
+    r = subprocess.run(["osascript","-e",script], capture_output=True, text=True)
+    if r.returncode != 0:
+        print(f"⚠️  AppleScript 警告: {r.stderr.strip()}", file=sys.stderr)
+
+def applescript_get_tab_colors():
+    script = """tell application "Terminal"
+  tell tab 1 of front window
+    set bg to background color
+    set fg to normal text color
+    set cu to cursor color
+    set o to ""
+    set o to o & "bg:" & (item 1 of bg) & "," & (item 2 of bg) & "," & (item 3 of bg) & ";"
+    set o to o & "fg:" & (item 1 of fg) & "," & (item 2 of fg) & "," & (item 3 of fg) & ";"
+    set o to o & "cu:" & (item 1 of cu) & "," & (item 2 of cu) & "," & (item 3 of cu) & ";"
+    return o
+  end tell
+end tell"""
+    r = subprocess.run(["osascript","-e",script], capture_output=True, text=True)
+    colors = {}
+    for seg in r.stdout.strip().split(";"):
+        seg = seg.strip()
+        if ":" not in seg: continue
+        k, v = seg.split(":",1)
+        parts = v.split(",")
+        if len(parts)==3:
+            colors[k] = "#{:02x}{:02x}{:02x}".format(
+                int(parts[0])//257, int(parts[1])//257, int(parts[2])//257)
+    return colors
+
+# ── 主题提取 ──────────────────────────────────────────────
+def cmd_extract():
+    print("⏳ 正在从 Termius 提取主题（约 30 秒）...")
+    tmp = tempfile.mkdtemp()
+    try:
+        subprocess.run(
+            ["npx","--yes","@electron/asar","extract", TERMIUS_ASAR, os.path.join(tmp,"u")],
+            check=True, capture_output=True)
+        js = os.path.join(tmp,"u","main-process","main-process.js")
+        with open(js,"r",errors="ignore") as f:
+            content = f.read()
+        pat = (r'\{name:"([^"]+)",colorPaletteOverrides:\[([^\]]+)\],'
+               r'backgroundColor:"(#[0-9a-fA-F]{6,8})",'
+               r'cursorColor:"(#[0-9a-fA-F]{6,8})",'
+               r'foregroundColor:"(#[0-9a-fA-F]{6,8})",'
+               r'selectionColor:"(#[0-9a-fA-F]{6,8})"')
+        themes = []
+        for name, pal_str, bg, cur, fg, sel in re.findall(pat, content):
+            if name == "Personal": continue
+            colors = re.findall(r'"(#[0-9a-fA-F]{6})"', pal_str)
+            themes.append({
+                "name": name,
+                "backgroundColor": bg[:7], "foregroundColor": fg[:7],
+                "cursorColor": cur[:7],    "selectionColor":  sel[:7],
+                "colorPaletteOverrides": colors[:16],
+            })
+        with open(THEMES_JSON,"w") as f: json.dump(themes, f, indent=2, ensure_ascii=False)
+        print(f"✅ 提取完成：{len(themes)} 个主题 → {THEMES_JSON}")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+# ── 列表 ─────────────────────────────────────────────────
+def cmd_list():
+    with open(THEMES_JSON) as f: themes = json.load(f)
+    cur = ""
+    if os.path.exists(CURRENT_JSON):
+        with open(CURRENT_JSON) as f: cur = json.load(f).get("name","")
+    dark  = [t for t in themes if brightness(t["backgroundColor"]) <  128]
+    light = [t for t in themes if brightness(t["backgroundColor"]) >= 128]
+    print(f"\n🌙 Dark ({len(dark)})")
+    for t in dark:  print(f"  {'▶ ' if t['name']==cur else '  '}{t['name']}")
+    print(f"\n☀️  Light ({len(light)})")
+    for t in light: print(f"  {'▶ ' if t['name']==cur else '  '}{t['name']}")
+    print()
+
+# ── 应用（直接改当前 tab 颜色，每窗口独立）──────────────
+def cmd_apply(name):
+    with open(THEMES_JSON) as f: themes = json.load(f)
+    theme = next((t for t in themes if t["name"].lower()==name.lower()), None)
+    if not theme:
+        print(f"❌ 找不到主题「{name}」，用 list 查看完整名称", file=sys.stderr); sys.exit(1)
+
+    colors = applescript_get_tab_colors()
+    ts   = datetime.now().strftime("%Y%m%d-%H%M%S")
+    path = os.path.join(BACKUP_DIR, f"{ts}.json")
+    with open(path,"w") as f: json.dump({"timestamp":ts, "colors":colors, "name":name}, f)
+    if not os.path.exists(ORIGINAL_JSON):
+        with open(ORIGINAL_JSON,"w") as f: json.dump({"colors":colors}, f)
+    bks = sorted(os.path.join(BACKUP_DIR,g) for g in os.listdir(BACKUP_DIR) if g.endswith(".json"))
+    for old in bks[:-MAX_BACKUPS]: os.remove(old)
+
+    applescript_apply_tab(theme)
+    with open(CURRENT_JSON,"w") as f: json.dump({"name":theme["name"]}, f)
+    print(f"✅ 当前窗口已切换到：{theme['name']}")
+
+# ── 回滚 ──────────────────────────────────────────────────
+def _rollback_colors(colors):
+    theme = {
+        "backgroundColor": colors.get("bg","#000000"),
+        "foregroundColor": colors.get("fg","#ffffff"),
+        "cursorColor":     colors.get("cu","#ffffff"),
+    }
+    applescript_apply_tab(theme)
+
+def cmd_rollback(ts=None):
+    if ts:
+        ms = sorted(os.path.join(BACKUP_DIR,f) for f in os.listdir(BACKUP_DIR) if f.startswith(ts))
+        if not ms: print(f"❌ 找不到备份：{ts}", file=sys.stderr); sys.exit(1)
+        path = ms[-1]
+    else:
+        bks = sorted(os.path.join(BACKUP_DIR,f) for f in os.listdir(BACKUP_DIR) if f.endswith(".json"))
+        if not bks: print("❌ 暂无备份记录", file=sys.stderr); sys.exit(1)
+        path = bks[-1]
+    with open(path) as f: data = json.load(f)
+    _rollback_colors(data.get("colors",{}))
+    print(f"✅ 当前窗口已回滚到 {data.get('timestamp','上次')} 的颜色")
+
+def cmd_restore():
+    if not os.path.exists(ORIGINAL_JSON):
+        print("❌ 没有出厂备份", file=sys.stderr); sys.exit(1)
+    with open(ORIGINAL_JSON) as f: data = json.load(f)
+    _rollback_colors(data.get("colors",{}))
+    print("✅ 当前窗口已恢复出厂原样")
+
+# ── SwiftBar 输出 ─────────────────────────────────────────
+def cmd_swiftbar():
+    cur = ""
+    if os.path.exists(CURRENT_JSON):
+        with open(CURRENT_JSON) as f: cur = json.load(f).get("name","")
+    # 优先用 PATH 里的 termius-theme，安装后统一在 ~/bin/
+    cli = shutil.which("termius-theme") or os.path.expanduser("~/bin/termius-theme")
+    print("🎨")
+    print("---")
+    print(f"{'当前：' + cur if cur else 'Termius 主题切换器'} | color=#888888 size=12")
+    print("---")
+    print(f"🔙 恢复原样 | shell={cli} param1=rollback refresh=true terminal=false")
+    print(f"🔙 恢复出厂原样 | shell={cli} param1=restore refresh=true terminal=false")
+    print("---")
+    if not os.path.exists(THEMES_JSON):
+        print(f"⚠️ 主题库未提取 | shell={cli} param1=extract refresh=true terminal=true")
+        return
+    with open(THEMES_JSON) as f: themes = json.load(f)
+    dark  = [t for t in themes if brightness(t["backgroundColor"]) <  128]
+    light = [t for t in themes if brightness(t["backgroundColor"]) >= 128]
+    print(f"🌙 Dark ({len(dark)}) | size=12")
+    for t in dark:
+        mark = " ✓" if t["name"]==cur else ""
+        n = t["name"].replace("'", "\\'")
+        print(f"-- {t['name']}{mark} | shell={cli} param1=apply param2='{n}' refresh=true terminal=false color={t['foregroundColor']}")
+    print(f"☀️ Light ({len(light)}) | size=12")
+    for t in light:
+        mark = " ✓" if t["name"]==cur else ""
+        n = t["name"].replace("'", "\\'")
+        print(f"-- {t['name']}{mark} | shell={cli} param1=apply param2='{n}' refresh=true terminal=false color={t['foregroundColor']}")
+    print("---")
+    print(f"🔄 刷新主题库 | shell={cli} param1=extract refresh=true terminal=true")
+    print(f"📂 打开主题文件夹 | shell=open param1={THEMES_DIR}")
+
+# ── 路由 ─────────────────────────────────────────────────
+cmd = sys.argv[1] if len(sys.argv)>1 else ""
+if   cmd=="extract":  cmd_extract()
+elif cmd=="list":     cmd_list()
+elif cmd=="apply":
+    if len(sys.argv)<3: print("用法：termius-theme apply \"主题名\"",file=sys.stderr); sys.exit(1)
+    cmd_apply(sys.argv[2])
+elif cmd=="rollback": cmd_rollback(sys.argv[2] if len(sys.argv)>2 else None)
+elif cmd=="restore":  cmd_restore()
+elif cmd=="current":
+    print(json.load(open(CURRENT_JSON)).get("name","（未记录）") if os.path.exists(CURRENT_JSON) else "（未记录）")
+elif cmd=="history":
+    fs = sorted(os.listdir(BACKUP_DIR), reverse=True)
+    [print(f"  {f}") for f in fs[:20]] if fs else print("暂无备份记录")
+elif cmd=="swiftbar": cmd_swiftbar()
+else:
+    print("""用法：
+  termius-theme extract        从 Termius 提取主题（首次必须）
+  termius-theme list           列出所有主题
+  termius-theme apply <名字>   应用主题到当前窗口
+  termius-theme rollback       恢复上次颜色
+  termius-theme restore        恢复出厂原样
+  termius-theme current        当前主题名
+  termius-theme history        备份历史""")
+PYEOF
